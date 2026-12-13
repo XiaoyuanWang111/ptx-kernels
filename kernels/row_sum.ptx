@@ -1,0 +1,59 @@
+// row_sum: out[r] = sum over j of m[r][j] for a row-major rows x cols float32 matrix,
+// one thread per row, summing left to right into an accumulator that starts at +0.0.
+//
+// The loop walks a pointer from &m[r][0] to &m[r][cols] in 4-byte steps and tests at
+// the bottom (one conditional branch per element); an empty row (cols == 0) skips it.
+// Offsets are 64-bit: r * cols is formed with mul.wide.u32, so it cannot overflow.
+// Launch: block = (B, 1, 1), grid = (ceil(rows / B), 1, 1).
+.version 7.0
+.target sm_52
+.address_size 64
+
+.visible .entry row_sum(
+    .param .u64 row_sum_param_m,        // device address of m[0][0]
+    .param .u64 row_sum_param_out,      // device address of out[0]
+    .param .u32 row_sum_param_rows,
+    .param .u32 row_sum_param_cols
+)
+{
+    .reg .pred  %p<4>;
+    .reg .b32   %r<7>;
+    .reg .f32   %f<3>;
+    .reg .b64   %rd<12>;
+
+    ld.param.u64        %rd1, [row_sum_param_m];    // %rd1 = m
+    ld.param.u64        %rd2, [row_sum_param_out];  // %rd2 = out
+    ld.param.u32        %r1, [row_sum_param_rows];  // %r1  = rows
+    ld.param.u32        %r2, [row_sum_param_cols];  // %r2  = cols
+    mov.u32             %r3, %ctaid.x;
+    mov.u32             %r4, %ntid.x;
+    mov.u32             %r5, %tid.x;
+    mad.lo.u32          %r6, %r3, %r4, %r5;         // %r6 = r, this thread's row
+    setp.ge.u32         %p1, %r6, %r1;
+    @%p1 bra            DONE;                       // bounds check on the row
+
+    cvta.to.global.u64  %rd3, %rd1;
+    cvta.to.global.u64  %rd4, %rd2;
+    mov.f32             %f1, 0f00000000;            // %f1 = acc = +0.0
+    setp.eq.u32         %p2, %r2, 0;
+    @%p2 bra            STORE;                      // empty row: nothing to add
+
+    mul.wide.u32        %rd5, %r6, %r2;             // %rd5 = r * cols (64-bit element index)
+    shl.b64             %rd6, %rd5, 2;              // %rd6 = 4 r cols, byte offset of row r
+    add.s64             %rd7, %rd3, %rd6;           // %rd7 = p = &m[r][0]
+    mul.wide.u32        %rd8, %r2, 4;               // %rd8 = 4 cols, bytes per row
+    add.s64             %rd9, %rd7, %rd8;           // %rd9 = end = &m[r][cols]
+LOOP:
+    ld.global.f32       %f2, [%rd7];                // %f2 = *p = m[r][j]
+    add.rn.f32          %f1, %f1, %f2;              // acc = acc + m[r][j]
+    add.s64             %rd7, %rd7, 4;              // p = p + 1 element
+    setp.lt.u64         %p3, %rd7, %rd9;            // %p3 = (p < end)
+    @%p3 bra            LOOP;                       // back edge, taken cols - 1 times
+
+STORE:
+    mul.wide.u32        %rd10, %r6, 4;
+    add.s64             %rd11, %rd4, %rd10;         // %rd11 = &out[r]
+    st.global.f32       [%rd11], %f1;               // out[r] = acc
+DONE:
+    ret;
+}

@@ -1,0 +1,74 @@
+// block_sum: partial[b] = sum of x[b*B + t] over t = 0 .. B-1, where B = ntid.x and
+// elements at or beyond n count as +0.0. One float32 partial sum per block.
+//
+// Each thread puts its element in .shared sdata[t]; then a tree: for s = B/2, B/4, ..., 1,
+// threads t < s do sdata[t] = sdata[t] + sdata[t + s], with bar.sync 0 after every step.
+// Every thread executes every bar.sync: the bounds check is a predicated load (no early
+// exit) and the "t < s" test only skips the add, not the barrier.
+// Launch: block = (B, 1, 1) with B a power of two, 1 <= B <= 1024 (sdata holds 1024
+// floats); grid = (max(1, ceil(n / B)), 1, 1).
+.version 7.0
+.target sm_52
+.address_size 64
+
+.visible .entry block_sum(
+    .param .u64 block_sum_param_x,
+    .param .u64 block_sum_param_partial,
+    .param .u32 block_sum_param_n
+)
+{
+    .reg .pred  %p<4>;
+    .reg .b32   %r<12>;
+    .reg .f32   %f<4>;
+    .reg .b64   %rd<9>;
+    .shared .align 4 .f32 sdata[1024];
+
+    ld.param.u64        %rd1, [block_sum_param_x];          // %rd1 = x
+    ld.param.u64        %rd2, [block_sum_param_partial];    // %rd2 = partial
+    ld.param.u32        %r1, [block_sum_param_n];           // %r1  = n
+    mov.u32             %r2, %ctaid.x;                      // %r2 = b
+    mov.u32             %r3, %ntid.x;                       // %r3 = B
+    mov.u32             %r4, %tid.x;                        // %r4 = t
+    mad.lo.u32          %r5, %r2, %r3, %r4;                 // %r5 = i = b B + t
+
+    mov.f32             %f1, 0f00000000;                    // %f1 = v = +0.0 if i >= n
+    setp.lt.u32         %p1, %r5, %r1;                      // %p1 = (i < n)
+    cvta.to.global.u64  %rd3, %rd1;
+    mul.wide.u32        %rd4, %r5, 4;
+    add.s64             %rd5, %rd3, %rd4;                   // %rd5 = &x[i]
+    @%p1 ld.global.f32  %f1, [%rd5];                        // v = x[i] only when i < n
+    mov.u32             %r6, sdata;                         // %r6 = .shared address of sdata[0]
+    shl.b32             %r7, %r4, 2;
+    add.s32             %r8, %r6, %r7;                      // %r8 = &sdata[t]
+    st.shared.f32       [%r8], %f1;                         // sdata[t] = v
+    bar.sync            0;                                  // all of sdata[0 .. B-1] written
+
+    shr.u32             %r9, %r3, 1;                        // %r9 = s = B / 2
+    setp.eq.u32         %p2, %r9, 0;
+    @%p2 bra            WRITE;                              // B == 1: no tree
+TREE:
+    setp.ge.u32         %p3, %r4, %r9;                      // %p3 = (t >= s): no add this step
+    @%p3 bra            SYNC;
+    shl.b32             %r10, %r9, 2;
+    add.s32             %r11, %r8, %r10;                    // %r11 = &sdata[t + s]
+    ld.shared.f32       %f2, [%r8];                         // %f2 = sdata[t]
+    ld.shared.f32       %f3, [%r11];                        // %f3 = sdata[t + s]
+    add.rn.f32          %f2, %f2, %f3;
+    st.shared.f32       [%r8], %f2;                         // sdata[t] = sdata[t] + sdata[t + s]
+SYNC:
+    bar.sync            0;                                  // reached by all B threads every step
+    shr.u32             %r9, %r9, 1;                        // s = s / 2
+    setp.ne.u32         %p2, %r9, 0;
+    @%p2 bra            TREE;
+
+WRITE:
+    setp.ne.u32         %p3, %r4, 0;
+    @%p3 bra            DONE;                               // only thread 0 writes the result
+    ld.shared.f32       %f2, [%r6];                         // %f2 = sdata[0], the block's sum
+    cvta.to.global.u64  %rd6, %rd2;
+    mul.wide.u32        %rd7, %r2, 4;
+    add.s64             %rd8, %rd6, %rd7;                   // %rd8 = &partial[b]
+    st.global.f32       [%rd8], %f2;
+DONE:
+    ret;
+}
