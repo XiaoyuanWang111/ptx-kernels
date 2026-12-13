@@ -1,0 +1,79 @@
+// vec_add_v4: c[i] = a[i] + b[i] for float32 arrays of n elements, four elements per thread.
+//
+// Thread j (global index) owns elements 4j .. 4j+3 (n/4 is integer division):
+//   j <  n/4  full vector: one 16-byte ld.global.v4.f32 from a and from b,
+//             four add.rn.f32, one 16-byte st.global.v4.f32 to c;
+//   j == n/4  tail: the n % 4 (0 to 3) remaining elements, each with scalar
+//             loads, add and store under its own predicate;
+//   j >  n/4  nothing.
+// Launch: block = (B, 1, 1), grid = (ceil(ceil(n / 4) / B), 1, 1).
+// Precondition: a, b and c are 16-byte aligned (a .v4.f32 access must be);
+// gpu/loader.py checks this when it allocates; ptxsim faults on a misaligned access.
+.version 7.0
+.target sm_52
+.address_size 64
+
+.visible .entry vec_add_v4(
+    .param .u64 vec_add_v4_param_a,
+    .param .u64 vec_add_v4_param_b,
+    .param .u64 vec_add_v4_param_c,
+    .param .u32 vec_add_v4_param_n
+)
+{
+    .reg .pred  %p<6>;
+    .reg .b32   %r<8>;
+    .reg .f32   %f<13>;
+    .reg .b64   %rd<11>;
+
+    ld.param.u64        %rd1, [vec_add_v4_param_a];     // %rd1 = a
+    ld.param.u64        %rd2, [vec_add_v4_param_b];     // %rd2 = b
+    ld.param.u64        %rd3, [vec_add_v4_param_c];     // %rd3 = c
+    ld.param.u32        %r1, [vec_add_v4_param_n];      // %r1  = n
+    cvta.to.global.u64  %rd4, %rd1;                     // .global address of a
+    cvta.to.global.u64  %rd5, %rd2;                     // .global address of b
+    cvta.to.global.u64  %rd6, %rd3;                     // .global address of c
+
+    mov.u32             %r2, %ctaid.x;
+    mov.u32             %r3, %ntid.x;
+    mov.u32             %r4, %tid.x;
+    mad.lo.u32          %r5, %r2, %r3, %r4;             // %r5 = j = ctaid.x * ntid.x + tid.x
+    mul.wide.u32        %rd7, %r5, 16;                  // %rd7 = 16 j, byte offset of element 4j
+    add.s64             %rd8, %rd4, %rd7;               // %rd8  = &a[4j]
+    add.s64             %rd9, %rd5, %rd7;               // %rd9  = &b[4j]
+    add.s64             %rd10, %rd6, %rd7;              // %rd10 = &c[4j]
+    shr.u32             %r6, %r1, 2;                    // %r6 = n / 4, the number of full vectors
+    setp.ge.u32         %p1, %r5, %r6;                  // %p1 = (j >= n/4): no full vector here
+    @%p1 bra            TAIL;
+
+    ld.global.v4.f32    {%f1, %f2, %f3, %f4}, [%rd8];   // a[4j .. 4j+3], one 16-byte load
+    ld.global.v4.f32    {%f5, %f6, %f7, %f8}, [%rd9];   // b[4j .. 4j+3]
+    add.rn.f32          %f9, %f1, %f5;
+    add.rn.f32          %f10, %f2, %f6;
+    add.rn.f32          %f11, %f3, %f7;
+    add.rn.f32          %f12, %f4, %f8;
+    st.global.v4.f32    [%rd10], {%f9, %f10, %f11, %f12};   // c[4j .. 4j+3], one 16-byte store
+    bra.uni             DONE;
+
+TAIL:
+    setp.ne.u32         %p2, %r5, %r6;                  // only thread j == n/4 owns the tail
+    @%p2 bra            DONE;
+    and.b32             %r7, %r1, 3;                    // %r7 = n % 4, tail length 0..3
+    setp.ge.u32         %p3, %r7, 1;                    // element 4j   exists
+    setp.ge.u32         %p4, %r7, 2;                    // element 4j+1 exists
+    setp.ge.u32         %p5, %r7, 3;                    // element 4j+2 exists
+    @%p3 ld.global.f32  %f1, [%rd8];
+    @%p3 ld.global.f32  %f5, [%rd9];
+    @%p3 add.rn.f32     %f9, %f1, %f5;
+    @%p3 st.global.f32  [%rd10], %f9;
+    @%p4 ld.global.f32  %f2, [%rd8+4];
+    @%p4 ld.global.f32  %f6, [%rd9+4];
+    @%p4 add.rn.f32     %f10, %f2, %f6;
+    @%p4 st.global.f32  [%rd10+4], %f10;
+    @%p5 ld.global.f32  %f3, [%rd8+8];
+    @%p5 ld.global.f32  %f7, [%rd9+8];
+    @%p5 add.rn.f32     %f11, %f3, %f7;
+    @%p5 st.global.f32  [%rd10+8], %f11;
+
+DONE:
+    ret;
+}

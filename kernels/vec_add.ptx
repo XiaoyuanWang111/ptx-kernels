@@ -1,0 +1,50 @@
+// vec_add: c[i] = a[i] + b[i] for float32 arrays of n elements, one element per thread.
+//
+// Launch: block = (B, 1, 1) with any B <= 1024, grid = (ceil(n / B), 1, 1).
+// Thread with global index i >= n does nothing.
+//
+// .version 7.0 / .target sm_52: see README.md, "Target and PTX version".
+.version 7.0
+.target sm_52
+.address_size 64
+
+.visible .entry vec_add(
+    .param .u64 vec_add_param_a,        // device address of a[0]
+    .param .u64 vec_add_param_b,        // device address of b[0]
+    .param .u64 vec_add_param_c,        // device address of c[0] (output)
+    .param .u32 vec_add_param_n         // number of elements
+)
+{
+    .reg .pred  %p<2>;
+    .reg .b32   %r<6>;
+    .reg .f32   %f<4>;
+    .reg .b64   %rd<11>;
+
+    ld.param.u64        %rd1, [vec_add_param_a];    // %rd1 = a   (generic address)
+    ld.param.u64        %rd2, [vec_add_param_b];    // %rd2 = b
+    ld.param.u64        %rd3, [vec_add_param_c];    // %rd3 = c
+    ld.param.u32        %r1, [vec_add_param_n];     // %r1  = n
+
+    mov.u32             %r2, %ctaid.x;              // %r2 = block index
+    mov.u32             %r3, %ntid.x;               // %r3 = threads per block
+    mov.u32             %r4, %tid.x;                // %r4 = thread index in the block
+    mad.lo.u32          %r5, %r2, %r3, %r4;         // %r5 = i = ctaid.x * ntid.x + tid.x
+
+    setp.ge.u32         %p1, %r5, %r1;              // %p1 = (i >= n), unsigned compare
+    @%p1 bra            DONE;                       // bounds check: out-of-range threads leave
+
+    cvta.to.global.u64  %rd4, %rd1;                 // generic -> .global address of a
+    cvta.to.global.u64  %rd5, %rd2;                 // ... of b
+    cvta.to.global.u64  %rd6, %rd3;                 // ... of c
+    mul.wide.u32        %rd7, %r5, 4;               // %rd7 = (u64) i * 4, byte offset of element i
+    add.s64             %rd8, %rd4, %rd7;           // %rd8  = &a[i]
+    add.s64             %rd9, %rd5, %rd7;           // %rd9  = &b[i]
+    add.s64             %rd10, %rd6, %rd7;          // %rd10 = &c[i]
+    ld.global.f32       %f1, [%rd8];                // %f1 = a[i]   (4-byte global load)
+    ld.global.f32       %f2, [%rd9];                // %f2 = b[i]
+    add.rn.f32          %f3, %f1, %f2;              // %f3 = a[i] + b[i], rounded to nearest even
+    st.global.f32       [%rd10], %f3;               // c[i] = %f3   (4-byte global store)
+
+DONE:
+    ret;
+}
