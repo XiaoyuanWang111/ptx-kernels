@@ -1,0 +1,160 @@
+// layernorm_rows: LayerNorm over the last dimension of a row-major rows x cols float32
+// matrix, with weight w[cols], bias b[cols] and eps (torch.nn.functional.layer_norm):
+//   mean = (sum_j x[r][j]) / cols
+//   var  = (sum_j (x[r][j] - mean)^2) / cols            (biased variance)
+//   y[r][j] = (x[r][j] - mean) * (1 / sqrt(var + eps)) * w[j] + b[j]
+//
+// One block per row, B = ntid.x threads. Thread t visits columns j = t, t+B, t+2B, ...,
+// so the B threads of a block read B consecutive floats at a time. Each sum is a
+// per-thread partial sum followed by the same .shared tree as block_sum.ptx.
+// Rounding: every float operation is IEEE round-to-nearest-even and named explicitly
+// (add/sub/mul/div/sqrt .rn, fma.rn), so the result is a fixed function of the input;
+// no approximate instruction (rsqrt.approx, div.approx, sqrt.approx) is used.
+// Launch: block = (B, 1, 1) with B a power of two, 1 <= B <= 1024; grid = (rows, 1, 1)
+// (or (1, 1, 1) when rows == 0). Precondition: 1 <= cols <= 2^24 (cols converts to
+// float32 exactly).
+.version 7.0
+.target sm_52
+.address_size 64
+
+.visible .entry layernorm_rows(
+    .param .u64 layernorm_rows_param_x,
+    .param .u64 layernorm_rows_param_y,
+    .param .u64 layernorm_rows_param_w,
+    .param .u64 layernorm_rows_param_b,
+    .param .u32 layernorm_rows_param_rows,
+    .param .u32 layernorm_rows_param_cols,
+    .param .f32 layernorm_rows_param_eps
+)
+{
+    .reg .pred  %p<4>;
+    .reg .b32   %r<13>;
+    .reg .f32   %f<20>;
+    .reg .b64   %rd<18>;
+    .shared .align 4 .f32 sdata[1024];
+
+    ld.param.u64        %rd1, [layernorm_rows_param_x];
+    ld.param.u64        %rd2, [layernorm_rows_param_y];
+    ld.param.u64        %rd3, [layernorm_rows_param_w];
+    ld.param.u64        %rd4, [layernorm_rows_param_b];
+    ld.param.u32        %r1, [layernorm_rows_param_rows];
+    ld.param.u32        %r2, [layernorm_rows_param_cols];
+    ld.param.f32        %f1, [layernorm_rows_param_eps];
+    mov.u32             %r3, %ctaid.x;                  // %r3 = r, this block's row
+    mov.u32             %r4, %ntid.x;                   // %r4 = B
+    mov.u32             %r5, %tid.x;                    // %r5 = t
+    setp.ge.u32         %p1, %r3, %r1;                  // r >= rows: the same for the whole block
+    @%p1 bra            DONE;
+
+    cvta.to.global.u64  %rd5, %rd1;                     // x
+    cvta.to.global.u64  %rd6, %rd2;                     // y
+    cvta.to.global.u64  %rd7, %rd3;                     // w
+    cvta.to.global.u64  %rd8, %rd4;                     // b
+    mul.wide.u32        %rd9, %r3, %r2;                 // r * cols, 64-bit
+    shl.b64             %rd10, %rd9, 2;                 // byte offset of row r
+    add.s64             %rd11, %rd5, %rd10;             // %rd11 = &x[r][0]
+    add.s64             %rd12, %rd6, %rd10;             // %rd12 = &y[r][0]
+    mov.u32             %r6, sdata;                     // %r6 = &sdata[0]
+    shl.b32             %r7, %r5, 2;
+    add.s32             %r8, %r6, %r7;                  // %r8 = &sdata[t]
+    cvt.rn.f32.u32      %f2, %r2;                       // %f2 = (float) cols
+
+    // Pass 1: %f3 = this thread's partial sum of x[r][j].
+    mov.f32             %f3, 0f00000000;
+    mov.u32             %r9, %r5;                       // %r9 = j = t
+SUM_LOOP:
+    setp.ge.u32         %p2, %r9, %r2;
+    @%p2 bra            SUM_DONE;
+    mul.wide.u32        %rd13, %r9, 4;
+    add.s64             %rd14, %rd11, %rd13;            // %rd14 = &x[r][j]
+    ld.global.f32       %f4, [%rd14];
+    add.rn.f32          %f3, %f3, %f4;
+    add.u32             %r9, %r9, %r4;                  // j = j + B
+    bra.uni             SUM_LOOP;
+SUM_DONE:
+    st.shared.f32       [%r8], %f3;                     // sdata[t] = partial sum
+    bar.sync            0;
+    shr.u32             %r10, %r4, 1;                   // %r10 = s = B / 2
+    setp.eq.u32         %p2, %r10, 0;
+    @%p2 bra            SUM_TREE_DONE;
+SUM_TREE:
+    setp.ge.u32         %p3, %r5, %r10;
+    @%p3 bra            SUM_TREE_SYNC;
+    shl.b32             %r11, %r10, 2;
+    add.s32             %r12, %r8, %r11;                // %r12 = &sdata[t + s]
+    ld.shared.f32       %f5, [%r8];
+    ld.shared.f32       %f6, [%r12];
+    add.rn.f32          %f5, %f5, %f6;
+    st.shared.f32       [%r8], %f5;                     // sdata[t] = sdata[t] + sdata[t + s]
+SUM_TREE_SYNC:
+    bar.sync            0;
+    shr.u32             %r10, %r10, 1;
+    setp.ne.u32         %p2, %r10, 0;
+    @%p2 bra            SUM_TREE;
+SUM_TREE_DONE:
+    ld.shared.f32       %f7, [%r6];                     // %f7 = row sum, read by every thread
+    div.rn.f32          %f8, %f7, %f2;                  // %f8 = mean
+    bar.sync            0;                              // every read of sdata[0] precedes pass 2's writes
+
+    // Pass 2: %f9 = this thread's partial sum of (x[r][j] - mean)^2.
+    mov.f32             %f9, 0f00000000;
+    mov.u32             %r9, %r5;
+VAR_LOOP:
+    setp.ge.u32         %p2, %r9, %r2;
+    @%p2 bra            VAR_DONE;
+    mul.wide.u32        %rd13, %r9, 4;
+    add.s64             %rd14, %rd11, %rd13;            // &x[r][j]
+    ld.global.f32       %f4, [%rd14];
+    sub.rn.f32          %f10, %f4, %f8;                 // d = x[r][j] - mean
+    fma.rn.f32          %f9, %f10, %f10, %f9;           // acc = d * d + acc, one rounding
+    add.u32             %r9, %r9, %r4;
+    bra.uni             VAR_LOOP;
+VAR_DONE:
+    st.shared.f32       [%r8], %f9;
+    bar.sync            0;
+    shr.u32             %r10, %r4, 1;
+    setp.eq.u32         %p2, %r10, 0;
+    @%p2 bra            VAR_TREE_DONE;
+VAR_TREE:
+    setp.ge.u32         %p3, %r5, %r10;
+    @%p3 bra            VAR_TREE_SYNC;
+    shl.b32             %r11, %r10, 2;
+    add.s32             %r12, %r8, %r11;
+    ld.shared.f32       %f5, [%r8];
+    ld.shared.f32       %f6, [%r12];
+    add.rn.f32          %f5, %f5, %f6;
+    st.shared.f32       [%r8], %f5;
+VAR_TREE_SYNC:
+    bar.sync            0;
+    shr.u32             %r10, %r10, 1;
+    setp.ne.u32         %p2, %r10, 0;
+    @%p2 bra            VAR_TREE;
+VAR_TREE_DONE:
+    ld.shared.f32       %f11, [%r6];                    // %f11 = sum of squared deviations
+    div.rn.f32          %f12, %f11, %f2;                // %f12 = var
+    add.rn.f32          %f13, %f12, %f1;                // %f13 = var + eps
+    sqrt.rn.f32         %f14, %f13;                     // %f14 = sqrt(var + eps), correctly rounded
+    div.rn.f32          %f15, 0f3F800000, %f14;         // %f15 = rstd = 1 / sqrt(var + eps)
+
+    // Pass 3: y[r][j] = (x[r][j] - mean) * rstd * w[j] + b[j].
+    mov.u32             %r9, %r5;
+OUT_LOOP:
+    setp.ge.u32         %p2, %r9, %r2;
+    @%p2 bra            DONE;
+    mul.wide.u32        %rd13, %r9, 4;                  // %rd13 = 4 j
+    add.s64             %rd14, %rd11, %rd13;            // &x[r][j]
+    add.s64             %rd15, %rd12, %rd13;            // &y[r][j]
+    add.s64             %rd16, %rd7, %rd13;             // &w[j]
+    add.s64             %rd17, %rd8, %rd13;             // &b[j]
+    ld.global.f32       %f4, [%rd14];
+    ld.global.f32       %f16, [%rd16];
+    ld.global.f32       %f17, [%rd17];
+    sub.rn.f32          %f10, %f4, %f8;                 // x[r][j] - mean
+    mul.rn.f32          %f18, %f10, %f15;               // xhat = (x[r][j] - mean) * rstd
+    fma.rn.f32          %f19, %f18, %f16, %f17;         // y = xhat * w[j] + b[j], one rounding
+    st.global.f32       [%rd15], %f19;
+    add.u32             %r9, %r9, %r4;
+    bra.uni             OUT_LOOP;
+DONE:
+    ret;
+}
